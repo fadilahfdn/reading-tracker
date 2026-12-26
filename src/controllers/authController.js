@@ -6,7 +6,7 @@ const nodemailer = require('nodemailer');
 const { OAuth2Client } = require('google-auth-library');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_key';
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID?.trim();
 const FRONTEND_URL = process.env.FRONTEND_URL || 'https://client-reading-tracker.vercel.app';
 const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
 
@@ -20,18 +20,24 @@ const transporter = nodemailer.createTransport({
 });
 
 const register = async (req, res) => {
-    const { email, username, password } = req.body;
+    const { email, username, password } = req.body || {};
 
-    if (!email || !username || !password) {
+    if (
+    typeof email !== 'string' || !email.trim() ||
+    typeof username !== 'string' || !username.trim() ||
+    typeof password !== 'string' || !password
+    ) {
         return res.status(400).json({ message: "Email, username, dan password wajib diisi!" });
     }
+
+    const normalizedEmail = email.trim().toLowerCase();
 
     try {
         const saltRounds = 10;
         const hashedPassword = await bcrypt.hash(password, saltRounds);
 
         const newUser = await prisma.user.create({
-            data: { email, username, password: hashedPassword }
+            data: { email: normalizedEmail, username, password: hashedPassword }
         });
 
         res.status(201).json({
@@ -73,9 +79,14 @@ const login = async (req, res) => {
 };
 
 const googleLogin = async (req, res) => {
-    const { credential } = req.body;
+    if (!GOOGLE_CLIENT_ID) {
+        console.error("GOOGLE_CLIENT_ID belum dikonfigurasi!");
+        return res.status(500).json({ message: "Konfigurasi autentikasi Google belum siap." });
+    }
 
-    if (!credential) {
+    const { credential } = req.body || {};
+
+    if (!credential || typeof credential !== 'string') {
         return res.status(400).json({ message: "Token Google tidak ditemukan!" });
     }
 
@@ -87,34 +98,59 @@ const googleLogin = async (req, res) => {
         });
 
         const payload = ticket.getPayload();
-        const { sub: googleId, email } = payload;
-
-        if (!email) {
-            return res.status(400).json({ message: "Email tidak tersedia dari akun Google!" });
+        if (!payload) {
+            return res.status(401).json({ message: "Payload token Google tidak valid!" });
         }
 
-        // Cek apakah email sudah pernah terdaftar di database
-        let user = await prisma.user.findUnique({ where: { email } });
+        const { sub: googleId, email, email_verified, aud } = payload;
+
+        if (
+            aud !== GOOGLE_CLIENT_ID ||
+            typeof googleId !== 'string' ||
+            !googleId ||
+            typeof email !== 'string' ||
+            !email ||
+            email_verified !== true
+        ) {
+            return res.status(401).json({ message: "Token atau email Google belum terverifikasi!" });
+        }
+
+        const normalizedEmail = email.trim().toLowerCase();
+
+        // Prioritaskan lookup via identitas stabil Google (sub / googleId)
+        let user = await prisma.user.findUnique({ where: { googleId } });
 
         if (!user) {
-            // Buat username unik otomatis untuk pengguna Google baru
-            const baseUsername = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || 'user';
-            const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-            const generatedUsername = `${baseUsername}_${randomSuffix}`;
+            // Fallback cek email yang sudah dinormalisasi untuk registrasi baru / linking
+            const existingByEmail = await prisma.user.findUnique({
+                where: { email: normalizedEmail }
+            });
 
-            user = await prisma.user.create({
-                data: {
-                    email,
-                    username: generatedUsername,
-                    googleId
+            if (existingByEmail) {
+                // Cegah masuk ke akun yang sudah terikat ke Google ID (sub) berbeda
+                if (existingByEmail.googleId && existingByEmail.googleId !== googleId) {
+                    return res.status(409).json({
+                        message: "Email ini sudah terhubung dengan akun Google lain."
+                    });
                 }
-            });
-        } else if (!user.googleId) {
-            // Account Linking: tautkan akun lama yang memakai email sama
-            user = await prisma.user.update({
-                where: { id: user.id },
-                data: { googleId }
-            });
+
+                user = await prisma.user.update({
+                    where: { id: existingByEmail.id },
+                    data: { googleId }
+                });
+            } else {
+                const baseUsername = normalizedEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || 'user';
+                const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+                const generatedUsername = `${baseUsername}_${randomSuffix}`;
+
+                user = await prisma.user.create({
+                    data: {
+                        email: normalizedEmail,
+                        username: generatedUsername,
+                        googleId
+                    }
+                });
+            }
         }
 
         // Terbitkan JWT lokal yang identik dengan login biasa
@@ -132,16 +168,17 @@ const googleLogin = async (req, res) => {
 };
 
 const forgotPassword = async (req, res) => {
-    const { email } = req.body;
+    const { email } = req.body || {};
 
-    if (!email) {
+    if (!email || typeof email !== 'string') {
         return res.status(400).json({ message: "Alamat email wajib diisi!"});
     }
+    const normalizedEmail = email.trim().toLowerCase();
 
     const genericSuccessMessage = "Jika email terdaftar di sistem kami, tautan reset password telah dikirim ke kotak masuk Anda.";
 
     try {
-        const user = await prisma.user.findUnique({ where: { email } });
+        const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
 
         // Tetap kembalikan respons sukses agar tidak membocorkan email terdaftar (anti email enumeration)
         if (!user) {
