@@ -5,10 +5,13 @@ const crypto = require('crypto');
 const nodemailer = require('nodemailer');
 const { OAuth2Client } = require('google-auth-library');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_key';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID?.trim();
 const FRONTEND_URL = process.env.FRONTEND_URL || 'https://client-reading-tracker.vercel.app';
 const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
+const JWT_SECRET = process.env.JWT_SECRET?.trim();
+if (!JWT_SECRET) {
+    throw new Error("FATAL: JWT_SECRET belum dikonfigurasi di environment variables!");
+}
 
 // konfigurasi pengirim email via SMTP Gmail
 const transporter = nodemailer.createTransport({
@@ -85,9 +88,9 @@ const login = async (req, res) => {
         }
 
         const token = jwt.sign(
-            { userId: user.id, username: user.username },
+            { userId: user.id, username: user.username, tokenVersion: user.tokenVersion },
             JWT_SECRET,
-            { expiresIn: '1d' }
+            { algorithm: 'HS256', expiresIn: '1d' }
         );
 
         return res.json({ message: "Login berhasil!", token });
@@ -153,10 +156,42 @@ const googleLogin = async (req, res) => {
                     });
                 }
 
-                user = await prisma.user.update({
-                    where: { id: existingByEmail.id },
-                    data: { googleId }
+                // Atomic linking: hanya jalan jika googleId masih null
+                const linkResult = await prisma.user.updateMany({
+                    where: {
+                        id: existingByEmail.id,
+                        googleId: null
+                    },
+                    data: {
+                        googleId,
+                        password: null,
+                        resetToken: null,
+                        resetTokenExpires: null,
+                        tokenVersion: { increment: 1 }
+                    }
                 });
+
+                if (linkResult.count === 0) {
+                    const latestUser = await prisma.user.findUnique({
+                        where: { id: existingByEmail.id }
+                    });
+
+                    if (latestUser && latestUser.googleId === googleId) {
+                        user = latestUser;
+                    } else {
+                        return res.status(409).json({
+                            message: "Email ini sudah terhubung dengan akun Google lain."
+                        });
+                    }
+                } else {
+                    user = await prisma.user.findUnique({
+                        where: { id: existingByEmail.id }
+                    });
+                }
+
+                if (!user) {
+                    return res.status(401).json({ message: "Akun tidak ditemukan. Silakan coba lagi." });
+                }
             } else {
                 const baseUsername = normalizedEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || 'user';
                 const randomSuffix = Math.floor(1000 + Math.random() * 9000);
@@ -174,13 +209,16 @@ const googleLogin = async (req, res) => {
 
         // Terbitkan JWT lokal yang identik dengan login biasa
         const token = jwt.sign(
-            { userId: user.id, username: user.username },
+            { userId: user.id, username: user.username, tokenVersion: user.tokenVersion },
             JWT_SECRET,
-            { expiresIn: '1d' }
+            { algorithm: 'HS256', expiresIn: '1d' }
         );
 
         return res.json({ message: "Login Google berhasil!", token });
     } catch (error) {
+        if (error?.code === 'P2002') {
+            return res.status(409).json({ message: "Akun sedang diproses, silakan coba login kembali." });
+        }
         console.error("Google OAuth Error:", error);
         return res.status(401).json({ message: "Verifikasi akun Google gagal!" });
     }
@@ -286,14 +324,25 @@ const resetPassword = async (req, res) => {
 
         const hashedPassword = await bcrypt.hash(password, 10);
 
-        await prisma.user.update({
-            where: { id: user.id },
+        const resetResult = await prisma.user.updateMany({
+            where: {
+                id: user.id,
+                resetToken: hashedToken,
+                resetTokenExpires: {
+                    gt: new Date()
+                }
+            },
             data: {
                 password: hashedPassword,
                 resetToken: null,
-                resetTokenExpires: null
+                resetTokenExpires: null,
+                tokenVersion: { increment: 1 }
             }
         });
+
+        if (resetResult.count === 0) {
+            return res.status(400).json({ message: "Tautan reset password tidak valid atau sudah kedaluwarsa." });
+        }
 
         return res.json({ message: "Password berhasil diperbarui! Silakan login dengan password baru Anda." });
     } catch (error) {

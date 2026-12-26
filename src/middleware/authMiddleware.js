@@ -1,7 +1,12 @@
 const jwt = require('jsonwebtoken');
-const JWT_SECRET = process.env.JWT_SECRET;
+const prisma = require('../config/db');
 
-const authenticateToken = (req, res, next) => {
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+    throw new Error("FATAL: JWT_SECRET belum dikonfigurasi di environment variables!");
+}
+
+const authenticateToken = async (req, res, next) => {
     // mengambil token dari header HTTP 'Authorization'
     const authHeader = req.header('authorization');
     
@@ -9,19 +14,50 @@ const authenticateToken = (req, res, next) => {
         return res.status(401).json({message: "Akses ditolak! Token tidak ditemukan."});
     }
 
-    // Pecah string dan ambil token asli di indeks ke-1 (setelah spasi)
-    const token = authHeader.split(' ')[1];
+    const token = authHeader.slice(7).trim();
+    if (!token) {
+        return res.status(401).json({ message: "Akses ditolak! Token tidak ditemukan." });
+    }
 
+    let verified;
     try {
         // verifikasi keaslian token
-        const verified = jwt.verify(token, JWT_SECRET);
-        
-        req.user = verified;
-
-        next();
+        verified = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
     } catch (error) {
         console.log("Error Verifikasi JWT:", error.message);
-        res.status(403).json({message: "Token tidak valid atau telah kedaluwarsa!"});
+        return res.status(403).json({message: "Token tidak valid atau telah kedaluwarsa!"});
+    }
+
+    // Validasi struktur payload wajib
+    if (
+        typeof verified !== 'object' ||
+        verified === null ||
+        !Number.isInteger(verified.userId) ||
+        !Number.isInteger(verified.tokenVersion)
+    ) {
+        return res.status(401).json({ message: "Token tidak valid. Silakan login kembali." });
+    }
+
+    try {
+        const user = await prisma.user.findUnique({
+            where: { id: verified.userId },
+            select: { id: true, username: true, tokenVersion: true }
+        });
+
+        if (!user || user.tokenVersion !== verified.tokenVersion) {
+            return res.status(401).json({ message: "Sesi tidak lagi berlaku. Silakan login kembali." });
+        }
+
+        req.user = {
+            userId: user.id,
+            username: user.username,
+            tokenVersion: user.tokenVersion
+        };
+
+        return next();
+    } catch (dbError) {
+        console.error("Auth Middleware DB Error:", dbError);
+        return res.status(500).json({ message: "Terjadi kesalahan pada server saat memverifikasi sesi." });
     }
 };
 
