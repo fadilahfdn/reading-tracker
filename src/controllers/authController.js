@@ -112,33 +112,40 @@ const googleLogin = async (req, res) => {
         return res.status(400).json({ message: "Token Google tidak ditemukan!" });
     }
 
+    // khusus verifikasi tanda tangan & klaim token ke Google (error -> 401)
+    let payload;
     try {
-        // Verifikasi tanda tangan kriptografis token ke server Google
         const ticket = await googleClient.verifyIdToken({
             idToken: credential,
             audience: GOOGLE_CLIENT_ID
         });
+        payload = ticket.getPayload();
+    } catch (error) {
+        console.error("Google Token Verification Error:", error);
+        return res.status(401).json({ message: "Verifikasi akun Google gagal!" });
+    }
 
-        const payload = ticket.getPayload();
-        if (!payload) {
-            return res.status(401).json({ message: "Payload token Google tidak valid!" });
-        }
+    if (!payload) {
+        return res.status(401).json({ message: "Payload token Google tidak valid!" });
+    }
 
-        const { sub: googleId, email, email_verified, aud } = payload;
+    const { sub: googleId, email, email_verified, aud } = payload;
 
-        if (
-            aud !== GOOGLE_CLIENT_ID ||
-            typeof googleId !== 'string' ||
-            !googleId ||
-            typeof email !== 'string' ||
-            !email ||
-            email_verified !== true
-        ) {
-            return res.status(401).json({ message: "Token atau email Google belum terverifikasi!" });
-        }
+    if (
+        aud !== GOOGLE_CLIENT_ID ||
+        typeof googleId !== 'string' ||
+        !googleId ||
+        typeof email !== 'string' ||
+        !email ||
+        email_verified !== true
+    ) {
+        return res.status(401).json({ message: "Token atau email Google belum terverifikasi!" });
+    }
 
-        const normalizedEmail = email.trim().toLowerCase();
+    const normalizedEmail = email.trim().toLowerCase();
 
+    // khusus operasi database Prisma & penerbitan JWT (error -> 409/500)
+    try {
         // Prioritaskan lookup via identitas stabil Google (sub / googleId)
         let user = await prisma.user.findUnique({ where: { googleId } });
 
@@ -219,8 +226,8 @@ const googleLogin = async (req, res) => {
         if (error?.code === 'P2002') {
             return res.status(409).json({ message: "Akun sedang diproses, silakan coba login kembali." });
         }
-        console.error("Google OAuth Error:", error);
-        return res.status(401).json({ message: "Verifikasi akun Google gagal!" });
+        console.error("Google Login DB/Server Error:", error);
+        return res.status(500).json({ message: "Terjadi kesalahan pada server. Silakan coba lagi nanti." });
     }
 };
 
