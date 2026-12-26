@@ -19,6 +19,17 @@ const transporter = nodemailer.createTransport({
     }
 });
 
+// Hash dummy sekali saat server menyala untuk menyamakan waktu respons login
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 10);
+
+// Mencegah injeksi HTML dari username pada template email
+const escapeHtml = (str) => String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 const register = async (req, res) => {
     const { email, username, password } = req.body || {};
 
@@ -53,16 +64,23 @@ const register = async (req, res) => {
 };
 
 const login = async (req, res) => {
-    const { username, password } = req.body;
+    const { username, password } = req.body || {};
 
-    if (!username || !password) {
+    if (
+        typeof username !== 'string' || !username.trim() ||
+        typeof password !== 'string' || !password
+    ) {
         return res.status(400).json({ message: "Username dan password wajib diisi!" });
     }
 
     try {
         const user = await prisma.user.findUnique({ where: { username } });
 
-        if (!user || !(await bcrypt.compare(password, user.password))) {
+        // Selalu jalankan bcrypt.compare agar waktu respons seragam
+        const targetHash = user?.password || DUMMY_HASH;
+        const isPasswordValid = await bcrypt.compare(password, targetHash);
+
+        if (!user || !user.password || !isPasswordValid) {
             return res.status(401).json({ message: "Username atau password salah!" });
         }
 
@@ -72,9 +90,10 @@ const login = async (req, res) => {
             { expiresIn: '1d' }
         );
 
-        res.json({ message: "Login berhasil!", token });
+        return res.json({ message: "Login berhasil!", token });
     } catch (error) {
-        res.status(500).json({ error: "Terjadi kesalahan pada sistem server" });
+        console.error("Login Error:", error);
+        return res.status(500).json({ error: "Terjadi kesalahan pada sistem server" });
     }
 };
 
@@ -170,47 +189,43 @@ const googleLogin = async (req, res) => {
 const forgotPassword = async (req, res) => {
     const { email } = req.body || {};
 
-    if (!email || typeof email !== 'string') {
-        return res.status(400).json({ message: "Alamat email wajib diisi!"});
+    if (typeof email !== 'string' || !email.trim()) {
+        return res.status(400).json({ message: "Alamat email wajib diisi!" });
     }
-    const normalizedEmail = email.trim().toLowerCase();
 
+    const normalizedEmail = email.trim().toLowerCase();
     const genericSuccessMessage = "Jika email terdaftar di sistem kami, tautan reset password telah dikirim ke kotak masuk Anda.";
 
     try {
         const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
 
-        // Tetap kembalikan respons sukses agar tidak membocorkan email terdaftar (anti email enumeration)
-        if (!user) {
-            return res.json({ message: genericSuccessMessage });
-        }
+        if (user) {
+            // Buat token acak 32-byte untuk dikirim ke email pengguna
+            const rawToken = crypto.randomBytes(32).toString('hex');
 
-        // Buat token acak 32-byte untuk dikirim ke email pengguna
-        const rawToken = crypto.randomBytes(32).toString('hex');
+            // Hash token dengan SHA-256 sebelum disimpan ke database
+            const hashedToken = crypto.createHash('sha256').update(rawToken).digest('hex');
+            const resetTokenExpires = new Date(Date.now() + 15 * 60 * 1000); // Berlaku 15 menit
 
-        // Hash token dengan SHA-256 sebelum disimpan ke database
-        const hashedToken = crypto.createHash('sha256').update(rawToken).digest('hex');
-        const resetTokenExpires = new Date(Date.now() + 15 * 60 * 1000); // Berlaku 15 menit
+            await prisma.user.update({
+                where: { id: user.id },
+                data: {
+                    resetToken: hashedToken,
+                    resetTokenExpires
+                }
+            });
 
-        await prisma.user.update({
-            where: { id: user.id },
-            data: {
-                resetToken: hashedToken,
-                resetTokenExpires
-            }
-        });
+            const resetUrl = `${FRONTEND_URL}/reset-password/${rawToken}`;
 
-        const resetUrl = `${FRONTEND_URL}/reset-password/${rawToken}`;
-
-        try {
-            await transporter.sendMail({
+            // Kirim email di latar belakang agar waktu respons & status HTTP tidak membocorkan email terdaftar
+            transporter.sendMail({
                 from: `"My Reading Tracker" <${process.env.EMAIL_USER}>`,
                 to: user.email,
                 subject: "Reset Password Akun Reading Tracker",
                 html: `
                     <div style="font-family: 'Inter', Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e4e4e0; border-radius: 12px; color: #2e2e32;">
                         <h2 style="margin-top: 0; color: #111113;">Permintaan Reset Password</h2>
-                        <p>Halo <strong>${user.username}</strong>,</p>
+                        <p>Halo <strong>${escapeHtml(user.username)}</strong>,</p>
                         <p>Kami menerima permintaan untuk mengatur ulang password akun Reading Tracker Anda. Klik tombol di bawah ini untuk membuat password baru:</p>
                         <div style="margin: 24px 0; text-align: center;">
                             <a href="${resetUrl}" style="background-color: #2563eb; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 8px; font-weight: 600; display: inline-block;">
@@ -220,15 +235,17 @@ const forgotPassword = async (req, res) => {
                         <p style="font-size: 13px; color: #6b6b73;">Tautan ini hanya berlaku selama <strong>15 menit</strong>. Jika Anda tidak merasa meminta reset password, abaikan saja email ini.</p>
                     </div>
                 `
+            }).catch(async (mailError) => {
+                console.error("Gagal mengirim email reset password:", mailError);
+                try {
+                    await prisma.user.updateMany({
+                        where: { id: user.id, resetToken: hashedToken },
+                        data: { resetToken: null, resetTokenExpires: null }
+                    });
+                } catch (cleanupError) {
+                    console.error("Gagal membersihkan resetToken setelah email gagal:", cleanupError);
+                }
             });
-        } catch (mailError) {
-            // Bersihkan token jika email gagal terkirim
-            await prisma.user.update({
-                where: { id: user.id },
-                data: { resetToken: null, resetTokenExpires: null }
-            });
-            console.error("Gagal mengirim email reset password:", mailError);
-            return res.status(500).json({ message: "Gagal mengirim email reset password. Coba lagi nanti." });
         }
 
         return res.json({ message: genericSuccessMessage });
@@ -240,9 +257,13 @@ const forgotPassword = async (req, res) => {
 
 const resetPassword = async (req, res) => {
     const { token } = req.params;
-    const { password } = req.body;
+    const { password } = req.body || {};
 
-    if (!password || password.length < 6) {
+    if (typeof token !== 'string' || !token.trim()) {
+        return res.status(400).json({ message: "Token reset password tidak valid." });
+    }
+
+    if (typeof password !== 'string' || password.length < 6) {
         return res.status(400).json({ message: "Password baru minimal harus terdiri dari 6 karakter!" });
     }
 
@@ -254,7 +275,7 @@ const resetPassword = async (req, res) => {
             where: {
                 resetToken: hashedToken,
                 resetTokenExpires: {
-                    gt: new Date() // Pastikan waktu kedaluwarsa masih lebih besar dari waktu sekarang
+                    gt: new Date()
                 }
             }
         });
