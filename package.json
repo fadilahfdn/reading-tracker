@@ -2,7 +2,7 @@
   "name": "reading-tracker",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
@@ -21,7 +21,8 @@
     "google-auth-library": "^11.3.4",
     "jsonwebtoken": "^9.0.3",
     "nodemailer": "^10.6.0",
-    "prisma": "^6.19.3"
+    "prisma": "^6.19.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "nodemon": "^3.1.14"
