@@ -63,6 +63,28 @@ Layanan *backend* RESTful API untuk aplikasi **Reading Tracker** yang menangani 
 
 ---
 
+## Architecture Decisions & Trade-offs
+
+### Keputusan: Autentikasi Hybrid (Email/Password + Google OAuth)
+
+Untuk kebutuhan pencatatan baca pribadi pada satu perangkat, pendekatan *local-first* (misalnya `localStorage` atau `IndexedDB` dengan fitur *export/import* JSON) sebenarnya sudah memadai dan lebih sederhana.
+
+Arsitektur *multi-user* dengan autentikasi Hybrid pada proyek ini dipertahankan karena tiga alasan:
+
+1. **Sinkronisasi lintas perangkat & isolasi data:** Koleksi buku tersimpan per akun di PostgreSQL sehingga progres baca dapat diakses dari desktop maupun perangkat mobile tanpa mencampur data antar pengguna.
+2. **Menghindari *rewrite* & regresi:** Alur autentikasi manual (*register*, *login*, *forgot-password*) dan Google OAuth sudah terimplementasi serta teruji. Membongkar salah satunya justru berisiko memicu regresi tanpa memberi nilai baru bagi pengguna.
+3. **Penguasaan *security boundary* nyata:** Mengelola sistem Hybrid melatih penanganan skenario keamanan produksi, mulai dari verifikasi *ID Token* sisi server, *hashing* token reset, hingga isolasi data antar pengguna.
+
+### Trade-off & Evaluasi (Jika Mulai dari Nol)
+
+Menggabungkan dua metode autentikasi sejak awal menambah beban pemeliharaan dan permukaan serangan. Jika membangun ulang aplikasi serupa untuk skala MVP, opsi yang lebih pragmatis adalah:
+- **Guest-First (*Progressive Auth*):** Izinkan pengguna langsung mencatat buku secara lokal tanpa login, lalu tawarkan login hanya saat mereka butuh sinkronisasi *cloud*.
+- **OAuth-Only (Google Sign-In):** Menghilangkan kebutuhan memelihara *password hashing*, alur *forgot-password*, serta keterbatasan kuota dan konfigurasi SMTP Gmail (*App Password*) di tahap awal.
+
+Keterbatasan skala MVP lain yang disadari dan dicatat untuk iterasi lanjutan:
+- `GET /books` belum menggunakan *pagination* (masih cukup untuk koleksi pribadi berukuran kecil).
+- Token reset masih dikirim melalui parameter URL (`/auth/reset-password/:token`), yang pada sistem produksi ketat idealnya dipindahkan ke *request body* agar tidak ikut tercatat di *access log* server.
+
 ## Menjalankan Proyek di Lokal
 
 1. **Clone repositori ini:**
