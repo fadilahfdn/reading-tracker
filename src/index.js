@@ -9,6 +9,14 @@ const PORT = process.env.PORT || 3000;
 app.use(cors());
 app.use(express.json());
 
+app.get('/', (req, res) => {
+    res.status(200).json({
+        status: 'ok',
+        service: 'Reading Tracker API',
+        health: '/health',
+    });
+});
+
 app.get('/health', (req, res) => {
     res.json({ status: "ok" });
 });
