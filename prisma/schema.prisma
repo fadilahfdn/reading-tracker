@@ -16,9 +16,10 @@ model User {
   username  String   @unique
   password  String?
   googleId  String?  @unique
-  resetToken  String?
+  resetToken  String? @unique
   resetTokenExpires DateTime?
   tokenVersion  Int @default(0)
+  yearlyGoal  Int?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   
@@ -50,6 +51,9 @@ model Book {
 
   // definisi relasi ke tabel User
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@index([userId, completedAt])
 }
 
 
