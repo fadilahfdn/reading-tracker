@@ -1,30 +1,24 @@
 const express = require('express');
 const router = express.Router();
-const prisma = require('../config/db');
 const authenticateToken = require('../middleware/authMiddleware');
 const bookController = require('../controllers/bookController');
 
-// menerapkan perlindungan JWT ke semua endpoint
+// Terapkan perlindungan JWT sekali untuk seluruh endpoint /books
 router.use(authenticateToken);
 
-// Cari buku dari internet via Open Library API
-router.get('/search', authenticateToken, bookController.searchExternalBook);
+// Route statis (WAJIB di atas route dinamis /:id)
+router.get('/search', bookController.searchExternalBook);
+router.get('/stats', bookController.getBookStats);
+router.get('/export', bookController.exportBooksCsv);
 
-// UPDATE PROGRESS: Mengubah posisi halaman membaca terakhir
-router.put('/:bookId/progress', authenticateToken, bookController.updateReadingProgress);
-
-// Mengambil semua data buku HANYA milik user yang sedang login
+// Route koleksi buku milik user aktif
 router.get('/', bookController.getAllBooks);
-
-// Menambahkan buku baru yang otomatis terikat dengan user yang login
 router.post('/', bookController.addBook);
 
-// Menghapus buku tertentu berdasarkan ID
-router.delete('/:bookId', bookController.deleteBook);
-
-// Menghapus buku tertentu berdasarkan ID
-router.put('/:id/review', authenticateToken, bookController.addRating);
+// Route item buku berdasarkan ID
+router.get('/:id', bookController.getBookById);
+router.put('/:id/progress', bookController.updateReadingProgress);
+router.put('/:id/review', bookController.addRating);
+router.delete('/:id', bookController.deleteBook);
 
 module.exports = router;
-
-

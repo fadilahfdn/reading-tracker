@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const nodemailer = require('nodemailer');
 const { OAuth2Client } = require('google-auth-library');
+const { z } = require('zod');
 
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID?.trim();
 const FRONTEND_URL = process.env.FRONTEND_URL || 'https://client-reading-tracker.vercel.app';
@@ -358,4 +359,84 @@ const resetPassword = async (req, res) => {
     }
 };
 
-module.exports = { register, login, googleLogin, forgotPassword, resetPassword };
+const safeUserSelect = {
+    id: true,
+    email: true,
+    username: true,
+    yearlyGoal: true,
+};
+
+const updateMeSchema = z
+    .object({
+        username: z
+            .string()
+            .trim()
+            .min(3, 'Username minimal 3 karakter.')
+            .max(50, 'Username maksimal 50 karakter.')
+            .optional(),
+        yearlyGoal: z
+            .number()
+            .int('Target baca tahunan harus berupa bilangan bulat.')
+            .min(1, 'Target baca tahunan minimal 1 buku.')
+            .max(1000, 'Target baca tahunan maksimal 1000 buku.')
+            .nullable()
+            .optional(),
+    })
+    .refine((data) => data.username !== undefined || data.yearlyGoal !== undefined, {
+        message: 'Minimal salah satu dari username atau yearlyGoal wajib dikirim.',
+    });
+
+const getMe = async (req, res, next) => {
+    try {
+        const user = await prisma.user.findUnique({
+            where: { id: req.user.userId },
+            select: safeUserSelect,
+        });
+
+        if (!user) {
+            return res.status(404).json({
+                message: 'Pengguna tidak ditemukan.',
+                code: 'NOT_FOUND',
+            });
+        }
+
+        return res.status(200).json({ user });
+    } catch (error) {
+        return next(error);
+    }
+};
+
+const updateMe = async (req, res, next) => {
+    try {
+        const parsed = updateMeSchema.parse(req.body ?? {});
+
+        const updateData = {};
+        if (parsed.username !== undefined) {
+            updateData.username = parsed.username;
+        }
+        if (parsed.yearlyGoal !== undefined) {
+            updateData.yearlyGoal = parsed.yearlyGoal;
+        }
+
+        const updatedUser = await prisma.user.update({
+            where: { id: req.user.userId },
+            data: updateData,
+            select: safeUserSelect,
+        });
+
+        return res.status(200).json({
+            message: 'Profil berhasil diperbarui!',
+            user: updatedUser,
+        });
+    } catch (error) {
+        if (error?.code === 'P2002') {
+            return res.status(409).json({
+                message: 'Username sudah digunakan oleh pengguna lain.',
+                code: 'CONFLICT',
+            });
+        }
+        return next(error);
+    }
+};
+
+module.exports = { register, login, googleLogin, forgotPassword, resetPassword, getMe, updateMe };
