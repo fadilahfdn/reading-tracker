@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const prisma = require('../config/db');
+const { INT4_MAX } = require('../utils/parseId');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {
@@ -28,12 +29,15 @@ const authenticateToken = async (req, res, next) => {
         return res.status(403).json({message: "Token tidak valid atau telah kedaluwarsa!"});
     }
 
-    // Validasi struktur payload wajib
+    // Validasi struktur payload wajib + batas INT4 PostgreSQL
     if (
         typeof verified !== 'object' ||
         verified === null ||
         !Number.isInteger(verified.userId) ||
-        !Number.isInteger(verified.tokenVersion)
+        verified.userId <= 0 ||
+        verified.userId > INT4_MAX ||
+        !Number.isInteger(verified.tokenVersion) ||
+        verified.tokenVersion < 0
     ) {
         return res.status(401).json({ message: "Token tidak valid. Silakan login kembali." });
     }
