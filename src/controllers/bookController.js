@@ -180,7 +180,7 @@ const searchExternalBook = async (req, res) => {
 
 // memperbarui progress halaman membaca
 const updateReadingProgress = async (req, res, next) => {
-    const bookIdParsed = parsePositiveIntId(req.params.bookId);
+    const bookIdParsed = parsePositiveIntId(req.params.id);
     if (bookIdParsed === null) {
         return res.status(400).json({
             message: 'ID Buku harus berupa bilangan bulat positif yang valid!',
@@ -614,7 +614,7 @@ const addBook = async (req, res, next) => {
 
 // Menghapus buku tertentu berdasarkan ID
 const deleteBook = async (req, res, next) => {
-    const bookIdParsed = parsePositiveIntId(req.params.bookId);
+    const bookIdParsed = parsePositiveIntId(req.params.id);
     if (bookIdParsed === null) {
         return res.status(400).json({
             message: 'ID Buku tidak valid!',
