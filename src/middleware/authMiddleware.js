@@ -26,7 +26,7 @@ const authenticateToken = async (req, res, next) => {
         verified = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
     } catch (error) {
         console.log("Error Verifikasi JWT:", error.message);
-        return res.status(403).json({message: "Token tidak valid atau telah kedaluwarsa!"});
+        return res.status(401).json({message: "Token tidak valid atau telah kedaluwarsa!"});
     }
 
     // Validasi struktur payload wajib + batas INT4 PostgreSQL
