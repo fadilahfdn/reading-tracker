@@ -3,6 +3,49 @@ const { z } = require('zod');
 const prisma = require('../config/db');
 const { parsePositiveIntId, INT4_MAX } = require('../utils/parseId');
 
+const ALLOWED_STATUSES = ['unread', 'reading', 'completed'];
+const ALLOWED_SORT_FIELDS = ['id', 'title', 'author', 'currentPage', 'rating', 'startedAt', 'completedAt'];
+const ALLOWED_SORT_ORDERS = ['asc', 'desc'];
+const CSV_COLUMNS = [
+    'id',
+    'title',
+    'author',
+    'status',
+    'startPage',
+    'endPage',
+    'currentPage',
+    'rating',
+    'review',
+    'startedAt',
+    'completedAt',
+    'coverUrl',
+];
+
+const parseQueryInt = (raw, { defaultValue, min, max, label }) => {
+    if (raw === undefined) return { value: defaultValue };
+    if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) {
+        return { error: `Parameter query '${label}' harus berupa bilangan bulat positif.` };
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+        return { error: `Parameter query '${label}' harus berada di antara ${min} dan ${max}.` };
+    }
+    return { value: parsed };
+};
+
+const escapeCsvCell = (value) => {
+    if (value === null || value === undefined) return '';
+    let str = value instanceof Date ? value.toISOString() : String(value);
+    // Cegah CSV formula injection saat dibuka di Excel / Google Sheets
+    if (/^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`;
+    }
+    if (/[",\r\n]/.test(str)) {
+        return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+};
+
 const isSafeHttpUrl = (value) => {
     try {
         const parsed = new URL(value);
@@ -224,13 +267,321 @@ const updateReadingProgress = async (req, res, next) => {
     }
 };
 
-// Mengambil semua data buku HANYA milik user yang sedang aktif
+// Mengambil data buku HANYA milik user aktif (pagination headers + filter opsional)
 const getAllBooks = async (req, res, next) => {
+    const pageResult = parseQueryInt(req.query.page, {
+        defaultValue: 1,
+        min: 1,
+        max: 100000,
+        label: 'page',
+    });
+    if (pageResult.error) {
+        return res.status(400).json({ message: pageResult.error, code: 'VALIDATION_ERROR' });
+    }
+
+    const limitResult = parseQueryInt(req.query.limit, {
+        defaultValue: 20,
+        min: 1,
+        max: 100,
+        label: 'limit',
+    });
+    if (limitResult.error) {
+        return res.status(400).json({ message: limitResult.error, code: 'VALIDATION_ERROR' });
+    }
+
+    const rawStatus = req.query.status;
+    let statusFilter;
+    if (rawStatus !== undefined) {
+        if (typeof rawStatus !== 'string' || !ALLOWED_STATUSES.includes(rawStatus)) {
+            return res.status(400).json({
+                message: `Parameter query 'status' harus salah satu dari: ${ALLOWED_STATUSES.join(', ')}.`,
+                code: 'VALIDATION_ERROR',
+            });
+        }
+        statusFilter = rawStatus;
+    }
+
+    const rawQ = req.query.q;
+    let searchFilter;
+    if (rawQ !== undefined) {
+        if (typeof rawQ !== 'string' || rawQ.trim().length > 200) {
+            return res.status(400).json({
+                message: "Parameter query 'q' harus berupa teks maksimal 200 karakter.",
+                code: 'VALIDATION_ERROR',
+            });
+        }
+        const trimmedQ = rawQ.trim();
+        if (trimmedQ.length > 0) {
+            searchFilter = trimmedQ;
+        }
+    }
+
+    const rawSortBy = req.query.sortBy;
+    let sortBy = 'id';
+    if (rawSortBy !== undefined) {
+        if (typeof rawSortBy !== 'string' || !ALLOWED_SORT_FIELDS.includes(rawSortBy)) {
+            return res.status(400).json({
+                message: `Parameter query 'sortBy' harus salah satu dari: ${ALLOWED_SORT_FIELDS.join(', ')}.`,
+                code: 'VALIDATION_ERROR',
+            });
+        }
+        sortBy = rawSortBy;
+    }
+
+    const rawOrder = req.query.order;
+    let order = 'desc';
+    if (rawOrder !== undefined) {
+        if (typeof rawOrder !== 'string' || !ALLOWED_SORT_ORDERS.includes(rawOrder)) {
+            return res.status(400).json({
+                message: "Parameter query 'order' harus 'asc' atau 'desc'.",
+                code: 'VALIDATION_ERROR',
+            });
+        }
+        order = rawOrder;
+    }
+
+    const page = pageResult.value;
+    const limit = limitResult.value;
+    const skip = (page - 1) * limit;
+
+    const where = { userId: req.user.userId };
+    if (statusFilter) {
+        where.status = statusFilter;
+    }
+    if (searchFilter) {
+        where.OR = [
+            { title: { contains: searchFilter, mode: 'insensitive' } },
+            { author: { contains: searchFilter, mode: 'insensitive' } },
+        ];
+    }
+
+    // Tie-breaker id: 'desc' menjaga urutan halaman stabil bila nilai kolom sort sama
+    const orderBy = sortBy === 'id' ? [{ id: order }] : [{ [sortBy]: order }, { id: 'desc' }];
+
+    try {
+        const [totalCount, books] = await Promise.all([
+            prisma.book.count({ where }),
+            prisma.book.findMany({ where, orderBy, skip, take: limit }),
+        ]);
+
+        const totalPages = totalCount === 0 ? 0 : Math.ceil(totalCount / limit);
+        const hasNextPage = page < totalPages;
+        const hasPrevPage = totalCount > 0 && page > 1;
+
+        res.set({
+            'X-Total-Count': String(totalCount),
+            'X-Page': String(page),
+            'X-Limit': String(limit),
+            'X-Total-Pages': String(totalPages),
+            'X-Has-Next-Page': String(hasNextPage),
+            'X-Has-Prev-Page': String(hasPrevPage),
+        });
+
+        // Body tetap array agar kompatibel dengan Dashboard.jsx saat ini
+        return res.status(200).json(books);
+    } catch (error) {
+        return next(error);
+    }
+};
+
+// Mengambil detail satu buku milik user aktif
+const getBookById = async (req, res, next) => {
+    const bookIdParsed = parsePositiveIntId(req.params.id);
+    if (bookIdParsed === null) {
+        return res.status(400).json({
+            message: 'ID Buku harus berupa bilangan bulat positif yang valid!',
+            code: 'INVALID_ID',
+        });
+    }
+
+    try {
+        const book = await prisma.book.findUnique({
+            where: { id: bookIdParsed },
+        });
+
+        if (!book || book.userId !== req.user.userId) {
+            return res.status(404).json({
+                message: 'Buku tidak ditemukan atau Anda tidak memiliki akses!',
+                code: 'NOT_FOUND',
+            });
+        }
+
+        return res.status(200).json(book);
+    } catch (error) {
+        return next(error);
+    }
+};
+
+// Mengambil ringkasan statistik membaca + progres target tahunan (UTC)
+const getBookStats = async (req, res, next) => {
+    const rawYear = req.query.year;
+    let year = new Date().getUTCFullYear();
+
+    if (rawYear !== undefined) {
+        if (typeof rawYear !== 'string' || !/^\d{4}$/.test(rawYear)) {
+            return res.status(400).json({
+                message: "Parameter query 'year' harus berupa 4 digit angka tahun.",
+                code: 'VALIDATION_ERROR',
+            });
+        }
+        const parsedYear = Number(rawYear);
+        if (parsedYear < 2000 || parsedYear > 2100) {
+            return res.status(400).json({
+                message: "Parameter query 'year' harus berada di antara 2000 dan 2100.",
+                code: 'VALIDATION_ERROR',
+            });
+        }
+        year = parsedYear;
+    }
+
+    const userId = req.user.userId;
+    const yearStart = new Date(Date.UTC(year, 0, 1));
+    const yearEnd = new Date(Date.UTC(year + 1, 0, 1));
+
+    try {
+        const [statusGroups, pageAgg, ratingAgg, completedInYearBooks, user] = await Promise.all([
+            prisma.book.groupBy({
+                by: ['status'],
+                where: { userId },
+                _count: { _all: true },
+            }),
+            prisma.book.aggregate({
+                where: { userId },
+                _sum: { currentPage: true, endPage: true },
+            }),
+            prisma.book.aggregate({
+                where: { userId, rating: { gt: 0 } },
+                _avg: { rating: true },
+                _count: { rating: true },
+            }),
+            prisma.book.findMany({
+                where: {
+                    userId,
+                    status: 'completed',
+                    completedAt: { gte: yearStart, lt: yearEnd },
+                },
+                select: { completedAt: true },
+            }),
+            prisma.user.findUnique({
+                where: { id: userId },
+                select: { yearlyGoal: true },
+            }),
+        ]);
+
+        const byStatus = { unread: 0, reading: 0, completed: 0 };
+        let totalBooks = 0;
+
+        for (const group of statusGroups) {
+            if (group.status in byStatus) {
+                byStatus[group.status] = group._count._all;
+            }
+            totalBooks += group._count._all;
+        }
+
+        const monthlyCounts = Array(12).fill(0);
+        for (const book of completedInYearBooks) {
+            if (book.completedAt) {
+                monthlyCounts[book.completedAt.getUTCMonth()] += 1;
+            }
+        }
+
+        const completedInYear = completedInYearBooks.length;
+        const yearlyGoal = user?.yearlyGoal ?? null;
+
+        return res.status(200).json({
+            year,
+            summary: {
+                totalBooks,
+                unreadBooks: byStatus.unread,
+                readingBooks: byStatus.reading,
+                completedBooks: byStatus.completed,
+                totalPagesRead: pageAgg._sum.currentPage ?? 0,
+                totalTargetPages: pageAgg._sum.endPage ?? 0,
+                averageRating:
+                    ratingAgg._avg.rating !== null
+                        ? Number(ratingAgg._avg.rating.toFixed(2))
+                        : null,
+                ratedBooksCount: ratingAgg._count.rating,
+            },
+            byStatus,
+            yearlyGoal: {
+                target: yearlyGoal,
+                completed: completedInYear,
+                remaining: yearlyGoal !== null ? Math.max(0, yearlyGoal - completedInYear) : null,
+                progressPercent:
+                    yearlyGoal !== null
+                        ? Math.min(100, Math.round((completedInYear / yearlyGoal) * 100))
+                        : null,
+                isReached: yearlyGoal !== null ? completedInYear >= yearlyGoal : null,
+            },
+            monthly: monthlyCounts.map((completed, index) => ({
+                month: index + 1,
+                completed,
+            })),
+        });
+    } catch (error) {
+        return next(error);
+    }
+};
+
+// Export koleksi buku user aktif sebagai file CSV
+const exportBooksCsv = async (req, res, next) => {
+    const rawFormat = req.query.format;
+    if (rawFormat !== undefined && rawFormat !== 'csv') {
+        return res.status(400).json({
+            message: "Saat ini parameter query 'format' hanya mendukung 'csv'.",
+            code: 'VALIDATION_ERROR',
+        });
+    }
+
+    const rawStatus = req.query.status;
+    const where = { userId: req.user.userId };
+    if (rawStatus !== undefined) {
+        if (typeof rawStatus !== 'string' || !ALLOWED_STATUSES.includes(rawStatus)) {
+            return res.status(400).json({
+                message: `Parameter query 'status' harus salah satu dari: ${ALLOWED_STATUSES.join(', ')}.`,
+                code: 'VALIDATION_ERROR',
+            });
+        }
+        where.status = rawStatus;
+    }
+
     try {
         const books = await prisma.book.findMany({
-            where: { userId: req.user.userId },
+            where,
+            orderBy: { id: 'asc' },
+            select: {
+                id: true,
+                title: true,
+                author: true,
+                status: true,
+                startPage: true,
+                endPage: true,
+                currentPage: true,
+                rating: true,
+                review: true,
+                startedAt: true,
+                completedAt: true,
+                coverUrl: true,
+            },
         });
-        return res.json(books);
+
+        const headerLine = CSV_COLUMNS.join(',');
+        const dataLines = books.map((book) =>
+            CSV_COLUMNS.map((col) => escapeCsvCell(book[col])).join(',')
+        );
+
+        // membantu Excel Windows membaca karakter non-ASCII dengan benar
+        const csvContent = `\uFEFF${[headerLine, ...dataLines].join('\r\n')}\r\n`;
+        const dateStamp = new Date().toISOString().slice(0, 10);
+
+        res.set({
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="reading-tracker-books-${dateStamp}.csv"`,
+            'X-Content-Type-Options': 'nosniff',
+        });
+
+        return res.status(200).send(csvContent);
     } catch (error) {
         return next(error);
     }
@@ -345,6 +696,9 @@ module.exports = {
     searchExternalBook,
     updateReadingProgress,
     getAllBooks,
+    getBookById,
+    getBookStats,
+    exportBooksCsv,
     addBook,
     deleteBook,
     addRating,
